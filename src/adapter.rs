@@ -115,10 +115,20 @@ pub fn read_acceptor<S: UnderlyingStream>(
   acceptor.read_tls(&mut read)
 }
 
-pub fn write_acceptor_alert<S: UnderlyingStream>(
+/// Sends the alert, waiting for the stream to be writable before each write.
+/// `writable()` may be a false positive; a `WouldBlock` consumes nothing of the
+/// alert, so the write is tried again once the stream is writable.
+pub async fn write_acceptor_alert<S: UnderlyingStream>(
   tcp: &S,
   mut alert: AcceptedAlert,
 ) -> io::Result<()> {
-  let mut write = ImplementWriteTrait(tcp);
-  alert.write_all(&mut write)
+  loop {
+    tcp.writable().await?;
+    match alert.write(&mut ImplementWriteTrait(tcp)) {
+      Ok(0) => return Ok(()),
+      Ok(_) => {}
+      Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+      Err(err) => return Err(err),
+    }
+  }
 }
