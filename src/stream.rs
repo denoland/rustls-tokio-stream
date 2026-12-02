@@ -408,17 +408,21 @@ impl<S: UnderlyingStream + 'static> TlsStream<S> {
   ) -> Result<ServerConnection, io::Error> {
     loop {
       tcp_handshake.readable().await?;
-      // Stop if connection was closed by client
-      if read_acceptor(tcp_handshake, &mut acceptor)? < 1 {
-        return Err(io::ErrorKind::ConnectionReset.into());
+      match read_acceptor(tcp_handshake, &mut acceptor) {
+        // Stop if connection was closed by client
+        Ok(0) => return Err(io::ErrorKind::ConnectionReset.into()),
+        Ok(_) => {}
+        // `readable()` may be a false positive (tokio documents this, and from
+        // tokio 1.54 an accepted socket starts out readable): wait again.
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+        Err(err) => return Err(err),
       }
 
       let accepted = match acceptor.accept() {
         Ok(Some(accepted)) => accepted,
         Ok(None) => continue,
         Err((e, alert)) => {
-          tcp_handshake.writable().await?;
-          write_acceptor_alert(tcp_handshake, alert)?;
+          write_acceptor_alert(tcp_handshake, alert).await?;
           return Err(rustls_to_io_error(e));
         }
       };
@@ -441,8 +445,15 @@ impl<S: UnderlyingStream + 'static> TlsStream<S> {
           //             Description: Close Notify (0)
           const FATAL_ALERT: &[u8] = b"\x15\x03\x03\x00\x02\x02\x00";
           for c in FATAL_ALERT {
-            tcp_handshake.writable().await?;
-            tcp_handshake.try_write(&[*c])?;
+            loop {
+              tcp_handshake.writable().await?;
+              match tcp_handshake.try_write(&[*c]) {
+                Ok(_) => break,
+                // `writable()` may be a false positive: wait again.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err),
+              }
+            }
           }
           return Err(err);
         }
@@ -452,8 +463,7 @@ impl<S: UnderlyingStream + 'static> TlsStream<S> {
           return Ok(tls);
         }
         Err((e, alert)) => {
-          tcp_handshake.writable().await?;
-          write_acceptor_alert(tcp_handshake, alert)?;
+          write_acceptor_alert(tcp_handshake, alert).await?;
           return Err(rustls_to_io_error(e));
         }
       }
@@ -1751,6 +1761,48 @@ pub(super) mod tests {
       }
     }
     Err("bad server")
+  }
+
+  /// The acceptor waits for a late ClientHello. `readable()` may resolve before
+  /// anything has arrived (from tokio 1.54 every accepted socket starts out
+  /// readable), and the read that follows is then a `WouldBlock`, which must not
+  /// fail the handshake.
+  #[tokio::test]
+  async fn test_acceptor_late_client_hello() -> TestResult {
+    let (server, client) = tcp_pair().await;
+    let mut server = TlsStream::new_server_side_acceptor(
+      server,
+      Arc::new(|_| Box::pin(make_config(Ok(&[])))),
+      None,
+    );
+    let a = spawn(async move {
+      server.handshake().await.unwrap();
+      server.write_all(b"hello?").await.unwrap();
+    });
+    let b = spawn(async move {
+      // Let the acceptor reach its first read before the ClientHello is sent.
+      tokio::time::sleep(Duration::from_millis(100)).await;
+      let mut client = TlsStream::new_client_side_test_options(
+        client,
+        client_config(&[]).into(),
+        "example.com".try_into().unwrap(),
+        None,
+        TestOptions::default(),
+      );
+      client.handshake().await.unwrap();
+      let mut buf = [0; 6];
+      client.read_exact(&mut buf).await.unwrap();
+      assert_eq!(buf.as_slice(), b"hello?");
+    });
+    // Without the fix the server fails and the client waits forever.
+    tokio::time::timeout(Duration::from_secs(10), async {
+      a.await?;
+      b.await
+    })
+    .await
+    .expect("handshake timed out")?;
+
+    Ok(())
   }
 
   /// Test that the handshake works, and we get the correct ALPN negotiated values.
