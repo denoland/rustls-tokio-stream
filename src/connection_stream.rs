@@ -719,10 +719,19 @@ mod tests {
     client.flush().await.unwrap();
     drop(client);
 
-    server.readable().await.unwrap();
-
     let mut buf = [0; 19000];
-    server.try_read(buf.as_mut_slice()).unwrap();
+    // readable() can wake before the byte is visible (a spurious wakeup),
+    // and try_read() then returns WouldBlock: wait again, as the acceptor does.
+    loop {
+      server.readable().await.unwrap();
+      match server.try_read(buf.as_mut_slice()) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+        res => {
+          res.unwrap();
+          break;
+        }
+      }
+    }
     server
       .try_read(buf.as_mut_slice())
       .expect_err("expected reset");
